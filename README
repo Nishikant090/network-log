@@ -1,0 +1,412 @@
+# 📡 Network Quality Prediction — End-to-End ML Project
+
+> Predicting mobile download speed (Downlink Mbps) from real-world network signal logs  
+> using AutoGluon AutoML on data collected from Airtel and Jio networks in India.
+
+---
+
+## 📁 Dataset Overview
+
+| File | Rows | Period | Device |
+|---|---|---|---|
+| `network_logs_1756976794378.csv` | 10,570 | Aug 2025 | Samsung SM-S901E (Airtel) |
+| `network_logs_1768131779033.csv` | 523 | Jan 2026 | Unknown (Jio) |
+| **Combined** | **11,093** | — | **2 devices** |
+
+Both files were merged vertically (stacked row-by-row) into one dataset.
+
+### Column Descriptions
+
+| Column | Type | Description |
+|---|---|---|
+| `Timestamp` | DateTime | When the measurement was recorded |
+| `DeviceID` | String | Unique device identifier (only 2 unique devices) |
+| `deviceMake` | String | Manufacturer (e.g. Samsung) |
+| `deviceModel` | String | Device model |
+| `Network provi.` | String | Carrier — Airtel or Jio |
+| `NetworkType` | String | Connection type — 2G / 3G / 4G / 5G |
+| `RSRP` | Float (dBm) | **Reference Signal Received Power** — raw signal strength |
+| `RSRQ` | Float (dB) | **Reference Signal Received Quality** — signal quality |
+| `SINR` | Float (dB) | **Signal-to-Interference-plus-Noise Ratio** — signal clarity |
+| `PCI` | Float | **Physical Cell ID** — identifies which cell tower is serving |
+| `Downlink(Mbps)` | Float | Download speed — **our prediction target** |
+| `Uplink(Mbps)` | Float | Upload speed |
+| `Velocity(km/h)` | Float | Device movement speed |
+| `Latitude` | Float | GPS latitude coordinate |
+| `Longitude` | Float | GPS longitude coordinate |
+
+---
+
+## 🎯 Target Variable Selection
+
+### Why `Downlink(Mbps)`?
+
+Choosing the right target is the most important decision in any ML project. The target must be:
+1. An **outcome**, not an identifier (rules out Latitude, Longitude, DeviceID)
+2. **Caused by** the other features, not the other way around
+3. **Meaningful and actionable** — someone must care about the prediction
+4. **Varied enough** for a model to learn from
+
+**Downlink(Mbps)** satisfies all four criteria:
+
+```
+Target sentence test (must make sense):
+"Given signal strength, device speed, network type, and location —
+predict the download speed a user will experience
+so a network engineer can identify weak coverage zones."
+
+✅ This sentence is complete and meaningful.
+```
+
+**Columns rejected as targets:**
+
+| Column | Reason Rejected |
+|---|---|
+| `Longitude` / `Latitude` | GPS coordinates — identifiers, not outcomes |
+| `NetworkType` | 95% of rows are LTE (4G) — too imbalanced |
+| `Uplink(Mbps)` | Near-duplicate of Downlink — redundant |
+| `RSRQ`, `SINR` | Low variance; engineer metrics not user-facing |
+
+---
+
+## ⚙️ Preprocessing Pipeline
+
+### Step 1 — Strip Units from Numeric Columns
+
+Raw data stored signal values as strings with units:
+```
+RSRP:          '-99 dBm'   →   -99.0
+Downlink:      '29 Mbps'   →   29.0
+Velocity:  '13.5 km/h'     →   13.5
+```
+Fixed using regex extraction:
+```python
+df[col] = df[col].astype(str).str.extract(r'([-\d.]+)').astype(float)
+```
+
+### Step 2 — Fix Corrupt SINR Values
+
+Some SINR readings contained `2147483647` — this is `INT_MAX`, a firmware error sentinel value from the device hardware. These were replaced with `NaN`:
+```python
+df.loc[df['SINR'] > 100, 'SINR'] = np.nan
+```
+
+### Step 3 — Strip Column Name Whitespace
+
+Several column names had leading spaces (` NetworkType`, ` airtel`). Stripped cleanly:
+```python
+df.columns = df.columns.str.strip()
+df['Network provi.'] = df['Network provi.'].str.strip()
+```
+
+### Step 4 — Parse Timestamps
+
+Extracted time-based features from raw timestamp strings:
+```python
+df['Timestamp'] = pd.to_datetime(df['Timestamp'], errors='coerce')
+df['hour']      = df['Timestamp'].dt.hour
+df['minute']    = df['Timestamp'].dt.minute
+df['day']       = df['Timestamp'].dt.day
+df['month']     = df['Timestamp'].dt.month
+df['dayofweek'] = df['Timestamp'].dt.dayofweek
+```
+
+### Step 5 — Handle Missing Values
+
+| Column Type | Strategy | Reason |
+|---|---|---|
+| Latitude / Longitude | **Drop rows** | A guessed GPS coordinate is worse than no data |
+| Numeric | **Fill with median** | Robust to outliers unlike mean |
+| Categorical | **Fill with mode** | Most frequent value is the safest guess |
+
+**Missing value counts (before cleaning):**
+
+| Column | Missing |
+|---|---|
+| Velocity(km/h) | 269 |
+| Latitude / Longitude | 269 |
+| RSRQ / SINR | 209 |
+| Downlink / Uplink | 92 |
+| RSRP | 12 |
+
+---
+
+## 🔧 Feature Engineering
+
+Six new features were created to help the model learn better patterns:
+
+### 1. `Signal_Quality` (and `Signal_Quality_enc`)
+Categorises RSRP into industry-standard 3GPP signal quality tiers:
+
+| RSRP Range | Category |
+|---|---|
+| > -80 dBm | Excellent |
+| -80 to -90 dBm | Good |
+| -90 to -100 dBm | Fair |
+| < -100 dBm | Poor |
+
+### 2. `Is_Moving`
+Binary flag: `1` if Velocity > 0, else `0`. Moving devices experience cell tower handovers which degrades speed.
+
+### 3. `Speed_Category` (and `Speed_Category_enc`)
+Categorical bucketing of velocity:
+
+| Range | Label |
+|---|---|
+| 0 km/h | Stationary |
+| 0–20 km/h | Walking/Slow |
+| 20–60 km/h | Urban Drive |
+| 60+ km/h | Highway |
+
+### 4. `Signal_Interference_Gap`
+```python
+df['Signal_Interference_Gap'] = df['RSRP'] - df['RSRQ']
+```
+A large gap between signal strength and signal quality indicates interference from neighbouring cell towers. This is a proxy for network congestion at the tower level.
+
+### 5. `Time_of_Day` (and `Time_of_Day_enc`)
+Network load changes by time:
+
+| Hour Range | Label |
+|---|---|
+| 6am – 12pm | Morning |
+| 12pm – 5pm | Afternoon |
+| 5pm – 9pm | Evening |
+| 9pm – 6am | Night |
+
+### 6. Encoded Categoricals
+All string categorical columns were label-encoded for AutoGluon:
+```python
+df['NetworkType_encoded'] = df['NetworkType'].astype('category').cat.codes
+df['Provider_encoded']    = df['Network provi.'].astype('category').cat.codes
+```
+
+---
+
+## 🔍 Correlation Matrix — What It Shows
+
+The correlation matrix measures the **linear relationship** between every pair of numeric columns. Values range from -1 to +1:
+
+| Value | Meaning |
+|---|---|
+| +1.0 | Perfect positive — both go up together |
+| 0.0 | No relationship |
+| -1.0 | Perfect negative — one goes up, other goes down |
+
+### Key Findings from the Correlation Matrix
+
+| Feature Pair | Correlation | Interpretation |
+|---|---|---|
+| **Velocity vs Downlink** | **-0.55** | Fastest signal: moving fast = slower downloads |
+| RSRP vs RSRQ | +0.64 | Strong signal = good quality (expected) |
+| RSRP vs SINR | +0.48 | Stronger signal = less noise interference |
+| Downlink vs Uplink | +0.57 | Fast download usually means fast upload too |
+| Longitude vs RSRP | -0.26 | Signal varies by geographic zone |
+| RSRP vs Downlink | +0.12 | Surprisingly weak — speed depends on more than just signal |
+
+> **Key Insight:** Velocity is the single strongest predictor of download speed. A fast-moving device forces frequent cell tower handovers, degrading throughput — the model learned this physical relationship directly from data.
+
+---
+
+## ⚠️ Data Leakage — What It Was and How It Was Fixed
+
+### What Happened
+
+An engineered feature `DL_UL_Ratio` was initially included:
+```python
+df['DL_UL_Ratio'] = df['Downlink(Mbps)'] / (df['Uplink(Mbps)'] + 1)
+```
+This feature **directly uses the target variable** (`Downlink(Mbps)`) in its calculation. The model could mathematically reverse this formula to recover the exact target — like giving a student the answer sheet during an exam.
+
+### The Evidence
+
+| Model Version | R² | RMSE | Status |
+|---|---|---|---|
+| With `DL_UL_Ratio` (leaked) | **0.9976** | 0.67 Mbps | ❌ Fake result |
+| Without leakage (clean) | **0.9704** | 2.38 Mbps | ✅ Real result |
+
+### The Fix
+
+Removed both leaky features from the training set:
+- `DL_UL_Ratio` — directly computed from target
+- `Uplink(Mbps)` — near-duplicate of target (same connection, correlated 0.57)
+
+> **Golden Rule:** Never use the target variable, or any direct mathematical transformation of it, as an input feature.
+
+---
+
+## 🤖 Model Training — AutoGluon
+
+### Configuration
+
+```python
+predictor = TabularPredictor(
+    label='Downlink(Mbps)',
+    eval_metric='rmse',
+    problem_type='regression'
+).fit(
+    train_data=train_df,
+    presets='best_quality',
+    time_limit=600
+)
+```
+
+### Why AutoGluon?
+
+AutoGluon automatically trains and tunes dozens of model families, stacks them in multiple layers, and selects the best combination — without manual hyperparameter tuning.
+
+### Models Trained
+
+| Model | Description |
+|---|---|
+| `LightGBM_BAG_L1` | LightGBM with 8-fold bagging, Layer 1 |
+| `LightGBMXT_BAG_L1` | LightGBM with extra trees, Layer 1 |
+| `LightGBM_BAG_L2` | LightGBM trained on L1 predictions, Layer 2 |
+| `LightGBMXT_BAG_L2` | Extra trees variant, Layer 2 |
+| `WeightedEnsemble_L2` | Weighted blend of L1 models |
+| `WeightedEnsemble_L3` | Weighted blend of all models — **AutoGluon's pick** |
+
+> Note: Neural networks (NN_TORCH, FASTAI), CatBoost, XGBoost, and Random Forest did not complete training within the 600-second limit. Increasing `time_limit=1800` would allow all model families to train.
+
+### DyStack (Dynamic Stacking)
+
+AutoGluon ran an automatic overfitting check before full training:
+```
+DyStack holdout RMSE: 3.26 Mbps
+Final validation RMSE: 2.78 Mbps
+Conclusion: Stacking is beneficial (no overfitting detected)
+```
+
+### Train/Test Split
+
+```
+Total rows  : 10,824 (after cleaning)
+Train set   :  8,659 rows (80%)
+Test set    :  2,165 rows (20%)
+Random seed : 42
+```
+
+---
+
+## 📊 Final Results
+
+### Model Leaderboard
+
+| Rank | Model | Test RMSE | Val RMSE |
+|---|---|---|---|
+| 1 | LightGBM_BAG_L1 | **2.36 Mbps** | 2.85 Mbps |
+| 2 | WeightedEnsemble_L3 | 2.38 Mbps | **2.78 Mbps** |
+| 3 | LightGBM_BAG_L2 | 2.38 Mbps | 2.85 Mbps |
+| 4 | WeightedEnsemble_L2 | 2.42 Mbps | 2.80 Mbps |
+| 5 | LightGBMXT_BAG_L1 | 2.59 Mbps | 2.87 Mbps |
+| 6 | LightGBMXT_BAG_L2 | 2.60 Mbps | 2.89 Mbps |
+
+> AutoGluon selected WeightedEnsemble_L3 as best model based on validation score. LightGBM_BAG_L1 actually performs marginally better on the held-out test set.
+
+### Evaluation Metrics
+
+```
+Baseline RMSE (always predict mean) :  13.83 Mbps
+Model RMSE                          :   2.38 Mbps
+Improvement over baseline           :   82.8%
+R² Score                            :   0.9704
+```
+
+### What These Numbers Mean in Plain English
+
+**RMSE of 2.38 Mbps** — On average, predictions are off by only 2.38 Mbps across a 0–104 Mbps range. That is a 2.3% error relative to the full range.
+
+**R² of 0.9704** — The model explains 97.04% of all variation in download speed. Only 2.96% remains unexplained (random congestion, server load, packet loss — factors not present in the data).
+
+**82.8% improvement** — The model is 5.8x more accurate than simply always guessing the average speed.
+
+### Accuracy by Speed Zone
+
+| Zone | Mean Error | Median Error | Rows |
+|---|---|---|---|
+| Poor (0–12 Mbps) | 0.94 Mbps | 0.12 Mbps | 515 |
+| Average (12–26 Mbps) | **0.55 Mbps** | 0.06 Mbps | 943 |
+| Good (26–104 Mbps) | 1.12 Mbps | 0.13 Mbps | 550 |
+
+The model is **most accurate in the 12–26 Mbps range** (mean error 0.55 Mbps) where most data points live. It is slightly less accurate in the high-speed zone (26–104 Mbps) due to fewer training examples at those speeds.
+
+---
+
+## 📈 Visual Results Interpretation
+
+### Plot 1 — Actual vs Predicted
+- Points follow the red diagonal (perfect prediction line) very closely
+- Slight scatter increases at higher speeds (40–100 Mbps) — fewer 5G samples
+- No systematic bias — points distributed equally above and below the line
+
+### Plot 2 — Error Distribution
+- Sharply peaked at 0 — most predictions are nearly exact
+- Mean error = **-0.06 Mbps** (essentially zero bias)
+- Std = **2.38 Mbps** — matches our RMSE exactly as expected
+- A few outliers on the left (–30 Mbps) — likely 0 Mbps dead zone rows misclassified
+
+---
+
+## 🚀 How to Reproduce
+
+```python
+# 1. Install dependencies
+pip install autogluon pandas numpy matplotlib seaborn scikit-learn
+
+# 2. Load and merge data
+df1 = pd.read_csv("network_logs_1756976794378.csv")
+df2 = pd.read_csv("network_logs_1768131779033.csv")
+df  = pd.concat([df1, df2], axis=0).reset_index(drop=True)
+
+# 3. Run preprocessing (strip units, fix SINR, parse timestamps)
+# 4. Run feature engineering (Signal_Quality, Is_Moving, etc.)
+# 5. Define leakage-free feature_cols (exclude DL_UL_Ratio, Uplink)
+# 6. Train/test split (80/20, random_state=42)
+# 7. Fit AutoGluon TabularPredictor with time_limit=600
+# 8. Evaluate with RMSE and R²
+```
+
+---
+
+## 🔮 Potential Improvements
+
+| Improvement | Expected Gain |
+|---|---|
+| Increase `time_limit=1800` | Let XGBoost, CatBoost, Neural Nets train — likely R² > 0.95 |
+| Add more devices / locations | Wider geographic coverage improves generalization |
+| Add tower density feature | Count of unique PCIs within radius — captures congestion |
+| Add time-series features | Rolling average of last 5 RSRP readings per device |
+| Separate model per NetworkType | 5G and 2G have very different speed distributions |
+
+---
+
+## 📦 Project Structure
+
+```
+project/
+├── network_logs_1756976794378.csv   ← Dataset 1 (Airtel, Aug 2025)
+├── network_logs_1768131779033.csv   ← Dataset 2 (Jio, Jan 2026)
+├── notebook.ipynb                   ← Full pipeline notebook
+├── README.md                        ← This file
+└── AutogluonModels/
+    └── ag-20260301_173451/          ← Saved trained models
+```
+
+---
+
+## 📚 Key Concepts Learned
+
+| Concept | What It Meant in This Project |
+|---|---|
+| **Target selection** | Longitude was picked by accident; Downlink was the right choice |
+| **Data leakage** | DL_UL_Ratio used the target to create a feature — fake 0.9976 R² |
+| **Unit stripping** | Signal columns stored as '-99 dBm' strings — must extract numbers |
+| **Corrupt values** | SINR had INT_MAX (2147483647) firmware errors — must clean |
+| **Correlation matrix** | Velocity (-0.55) is the strongest predictor of download speed |
+| **Ensemble models** | WeightedEnsemble_L3 blends multiple LightGBM models for best result |
+| **RMSE vs R²** | RMSE tells error in real units (Mbps); R² tells % of variance explained |
+| **Baseline comparison** | A model must beat "always predict the mean" to be considered useful |
+
+---
+
+*Project completed using AutoGluon 1.5.0 on Google Colab | Python 3.12 | PyTorch 2.9.1*
